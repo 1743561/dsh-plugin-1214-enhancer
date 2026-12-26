@@ -15,6 +15,15 @@ import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { QUALITY_TASKS, CONFIDENCE_TASKS, INNOVATION_BASE, INNOVATION_ENHANCED } from './src/experimentPrompts.js'
 import { queryTerms, rowScore, parseArray, projectVisible } from './src/libraryScoring.js'
+import {
+  resolveParallelToolGate,
+  assessParallelBatch,
+  captureToolCalls,
+  createSessionSerialQueue,
+  createRotatingJsonlWriter,
+} from './src/parallelGate.js'
+
+export { assessParallelBatch }
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_WORKSPACE = process.env.DSH_1214_WORKSPACE || path.resolve(PLUGIN_DIR, '..')
@@ -24,6 +33,18 @@ const PROTECTED_PATHS = [FISH_HOME, ...String(process.env.DSH_1214_PROTECTED_PAT
 
 export const name = '1214-enhancer'
 export const inject = ['sessions', 'tools', 'llm']
+
+export function contractVerifyOptIn(config) {
+  return Boolean(config && config.contractVerifyEnabled === true)
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function bucketCacheKey(text) {
+  return sha256Hex(String(text || '').trim().slice(0, 1200))
+}
 
 function norm(p) {
   return path.resolve(p).replace(/[\\/]+$/, '').toLowerCase()
@@ -323,7 +344,7 @@ async function loadCodeGroups(dbPath, limit = 8, topic = '') {
     const db = new DatabaseSync(dbPath)
     let rows = db.prepare(
       'SELECT id, title, purpose, language, tags, updated_at FROM code_records ORDER BY updated_at DESC',
-    ).all(100)
+    ).all()
     if (topic && String(topic).trim()) {
       const terms = [...new Set(String(topic).toLowerCase().split(/\s+/).filter(t => t.length >= 2))]
       if (!terms.includes(String(topic).toLowerCase())) terms.push(String(topic).toLowerCase())
@@ -1207,7 +1228,7 @@ function buildExperimentTool({ llm, dataDir, workspaceRoot, getRoute, subprocess
 
   async function runInnovation(rounds, topic) {
     const dbPath = path.join(dataDir, 'library.db')
-    const groups = await loadCodeGroups(dbPath, 8, topic)
+    const groups = await loadCodeGroups(dbPath, 12, topic)
     if (!groups.length) return { error: 'no code groups in library', db: dbPath }
     const context = formatCodeGroups(groups)
     const scenario = topic ? `\n应用场景/额外要求：${topic}` : ''
@@ -2397,10 +2418,15 @@ export function apply(ctx, config = {}) {
   const dataDir = config.dataDir || path.join(workspaceRoot, 'dsh-plugin-1214-enhancer', 'data')
   let ledgerPath = config.ledgerPath || path.join(dataDir, 'cost_ledger.jsonl')
   let eventsPath = config.eventsPath || path.join(dataDir, 'host_events.jsonl')
-  const pathChecks = [['dataDir', dataDir], ['ledgerPath', ledgerPath], ['eventsPath', eventsPath]]
+  const parallelToolGate = resolveParallelToolGate(config.parallelToolGate)
+  const parallelGatePath = path.join(dataDir, 'parallel_gate.jsonl')
+  const pathChecks = [
+    ['dataDir', dataDir], ['ledgerPath', ledgerPath], ['eventsPath', eventsPath],
+    ['parallelGatePath', parallelGatePath],
+  ]
   const features = (config.features && typeof config.features === 'object') ? config.features : {}
-  const ledgerEnabled = features.ledger === true || (features.ledger === undefined && fs.existsSync(ledgerPath))
-  const eventsEnabled = features.events === true || (features.events === undefined && fs.existsSync(eventsPath))
+  const ledgerEnabled = features.ledger === true
+  const eventsEnabled = features.events === true
   const pierceEnabled = features.pierce === true
   if (!ledgerEnabled) ledgerPath = null
   if (!eventsEnabled) eventsPath = null
@@ -2421,6 +2447,34 @@ export function apply(ctx, config = {}) {
       throw new Error(`1214: ${name}=${p} 必须位于 workspaceRoot 内且不能是受保护路径。`)
     }
   }
+  if (parallelToolGate.warnings.length > 0) {
+    const message = `1214 parallelToolGate 配置有非法值，已安全降级: ${parallelToolGate.warnings.join('; ')}`
+    let warned = false
+    try {
+      const logger = ctx.logger
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(message)
+        warned = true
+      } else if (typeof logger === 'function') {
+        const named = logger('1214-enhancer')
+        if (named && typeof named.warn === 'function') {
+          named.warn(message)
+          warned = true
+        }
+      }
+    } catch {}
+    if (!warned) {
+      try {
+        if (ctx && typeof ctx.warn === 'function') {
+          ctx.warn(message)
+          warned = true
+        }
+      } catch {}
+    }
+    if (!warned) {
+      try { console.warn(message) } catch {}
+    }
+  }
   const holidays = loadHolidays(dataDir)
 
   const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions
@@ -2428,6 +2482,7 @@ export function apply(ctx, config = {}) {
   const subprocessSvc = typeof ctx.get === 'function' ? (ctx.get('subprocess') || ctx.subprocess) : ctx.subprocess
   const sandboxSvc = typeof ctx.get === 'function' ? (ctx.get('sandbox') || ctx.sandbox) : ctx.sandbox
   const webSvc = typeof ctx.get === 'function' ? (ctx.get('web') || ctx.web) : ctx.web
+  const toolsSvc = typeof ctx.get === 'function' ? (ctx.get('tools') || ctx.tools) : ctx.tools
 
   function cwdOf(sessionId) {
     if (!sessionId || !sessions || typeof sessions.get !== 'function') return undefined
@@ -2473,12 +2528,22 @@ export function apply(ctx, config = {}) {
   const mainlineState = new Map()
   const branchState = new Map()
   let branchCallsPending = 0
+  const gateCalls = new Map()
+  const gateSessionCalls = new Map()
+  const gateQueue = createSessionSerialQueue()
+  let disposeGateSession = () => {}
+  let disposeGateExecute = () => {}
   try {
-    const cached = JSON.parse(fs.readFileSync(path.join(dataDir, 'bucket_cache.json'), 'utf8'))
-    if (cached && typeof cached === 'object') {
-      for (const [k, v] of Object.entries(cached)) {
-        if (typeof v === 'string' && ['code', 'repo', 'conversation', 'unknown'].includes(v)) bucketCache.set(k, v)
+    const cacheFile = path.join(dataDir, 'bucket_cache.json')
+    const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
+    if (cached && typeof cached === 'object' && !Array.isArray(cached)) {
+      let migrated = false
+      for (const [rawKey, v] of Object.entries(cached)) {
+        const key = /^[0-9a-f]{64}$/.test(rawKey) ? rawKey : sha256Hex(rawKey)
+        if (key !== rawKey) migrated = true
+        if (typeof v === 'string' && ['code', 'repo', 'conversation', 'unknown'].includes(v)) bucketCache.set(key, v)
       }
+      if (migrated) fs.writeFileSync(cacheFile, JSON.stringify(Object.fromEntries(bucketCache)), 'utf8')
     }
   } catch {}
 
@@ -2563,7 +2628,7 @@ export function apply(ctx, config = {}) {
           bucket = classifyBucket(text)
           source = 'rule'
           if (bucket === 'unknown' && text && llmSvc && config.classifyWithLlm !== false) {
-            const key = text.trim().slice(0, 1200)
+            const key = bucketCacheKey(text)
             if (bucketCache.has(key)) {
               bucket = bucketCache.get(key)
               source = 'llm_cached'
@@ -2754,7 +2819,7 @@ export function apply(ctx, config = {}) {
       }
       if (rec.done || rec.attempts >= verifyMaxAttempts) return
       if (!answer || answer.length < 20) return
-      if (!rec.contractChecked && config.contractVerifyEnabled !== false
+      if (!rec.contractChecked && contractVerifyOptIn(config)
         && /contract|契约|不变量|guarantee|code-/.test(`${rec.userText || ''}\n${answer}`)) {
         rec.contractChecked = true
         try {
@@ -2821,6 +2886,164 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  function gateKey(sessionId, callId) {
+    return `${String(sessionId)}\u0000${String(callId)}`
+  }
+
+  function cleanupGateSession(sessionId) {
+    try {
+      const keys = gateSessionCalls.get(String(sessionId))
+      if (keys) for (const key of keys) gateCalls.delete(key)
+      gateSessionCalls.delete(String(sessionId))
+    } catch {}
+  }
+
+  function assessGateBatch(batch, agent) {
+    if (batch.assessment) return batch.assessment
+    if (batch.calls.length <= 1) {
+      batch.assessment = { decision: 'allow', reasons: [], size: batch.calls.length }
+      for (const call of batch.calls) call.args = null
+      return batch.assessment
+    }
+    try {
+      let definitions = []
+      try {
+        if (toolsSvc && typeof toolsSvc.getAll === 'function') definitions = toolsSvc.getAll(agent) || []
+      } catch {}
+      const byName = new Map()
+      for (const def of definitions) {
+        if (def && typeof def.name === 'string') byName.set(def.name, def)
+      }
+      for (const call of batch.calls) {
+        let safe = false
+        const def = call.argsValid ? byName.get(call.name) : undefined
+        if (def && typeof def.isConcurrencySafe === 'function') {
+          try { safe = def.isConcurrencySafe(call.args) === true } catch { safe = false }
+        }
+        call.concurrencySafe = safe
+      }
+      batch.assessment = assessParallelBatch(batch.calls, {
+        allow: parallelToolGate.allow,
+        block: parallelToolGate.block,
+        trustConcurrencySafe: parallelToolGate.trustConcurrencySafe,
+        maxParallel: parallelToolGate.maxParallel,
+      })
+    } catch {
+      batch.assessment = { decision: 'serial', reasons: ['assessment_error'], size: batch.calls.length }
+    } finally {
+      for (const call of batch.calls) call.args = null
+    }
+    return batch.assessment
+  }
+
+  if (parallelToolGate.enabled) {
+    const gateWriter = createRotatingJsonlWriter(parallelGatePath)
+    disposeGateSession = ctx.on('session/event', (session, event) => {
+      try {
+        if (!session || !event) return
+        const sessionId = String(session.id || (session.header && session.header.id) || '')
+        if (!sessionId || !inWorkspace(sessionId)) return
+        if (event.type === 'turn/end') {
+          cleanupGateSession(sessionId)
+          return
+        }
+        if (event.type !== 'assistant/message') return
+        const data = (event && event.data) || {}
+        const message = data.message || {}
+        const calls = captureToolCalls(message.content)
+        if (!calls.length) return
+        const batch = {
+          batchId: `pg-${sessionId}-${data.turn ?? 0}-${data.step ?? 0}-${event.seq ?? randomUUID()}`,
+          sessionId,
+          turn: data.turn,
+          step: data.step,
+          calls,
+          assessment: null,
+          capturedAt: Date.now(),
+        }
+        const keys = gateSessionCalls.get(sessionId) || new Set()
+        for (const call of calls) {
+          if (!call.callId) continue
+          const key = gateKey(sessionId, call.callId)
+          gateCalls.set(key, { batch, call })
+          keys.add(key)
+        }
+        gateSessionCalls.set(sessionId, keys)
+      } catch {}
+    })
+
+    disposeGateExecute = ctx.on('tools/execute', async (exec, next) => {
+      let entry
+      try {
+        const sessionId = exec && exec.agent && exec.agent.id !== undefined ? String(exec.agent.id) : ''
+        entry = sessionId ? gateCalls.get(gateKey(sessionId, exec.callId)) : undefined
+      } catch {}
+      if (!entry) return await next()
+
+      const { batch, call } = entry
+      const assessment = batch.assessment || assessGateBatch(batch, exec.agent)
+      const enforce = assessment.decision === 'serial' && parallelToolGate.mode === 'enforce'
+      const enteredMs = Date.now()
+      let release = null
+      let startedMs = null
+      let endedMs = null
+      let ok = false
+      let dispatched = false
+      let abortedWaiting = false
+      let queueWaitMs = 0
+      try {
+        if (enforce) {
+          const queueEnteredMs = Date.now()
+          try {
+            release = await gateQueue.acquire(batch.sessionId, exec.signal)
+            queueWaitMs = Date.now() - queueEnteredMs
+          } catch (e) {
+            if (e && e.name === 'AbortError') abortedWaiting = true
+            throw e
+          }
+        }
+        startedMs = Date.now()
+        dispatched = true
+        const result = await next()
+        ok = !(result && result.isError === true)
+        endedMs = Date.now()
+        return result
+      } catch (e) {
+        endedMs = Date.now()
+        ok = false
+        throw e
+      } finally {
+        if (endedMs === null) endedMs = Date.now()
+        try { if (release) release() } catch {}
+        const shouldLog = batch.calls.length > 1 || !ok || abortedWaiting || queueWaitMs > 0
+        if (shouldLog) try {
+          gateWriter.append({
+            ts: new Date().toISOString(),
+            session_id: batch.sessionId,
+            turn: batch.turn,
+            step: batch.step,
+            batch_id: batch.batchId,
+            call_id: call.callId || null,
+            tool: call.name || null,
+            order: call.order,
+            batch_size: batch.calls.length,
+            decision: assessment.decision,
+            reasons: assessment.reasons,
+            mode: parallelToolGate.mode,
+            enforced: enforce,
+            started_ms: startedMs,
+            ended_ms: endedMs,
+            waited_ms: (startedMs === null ? endedMs : startedMs) - enteredMs,
+            ok,
+            dispatched,
+            ...(abortedWaiting ? { aborted: true } : {}),
+            args_preview: call.argsPreview,
+          })
+        } catch {}
+      }
+    }, { prepend: true })
+  }
+
   const disposeDisposed = ctx.on('agent/disposed', (payload) => {
     try {
       const id = payload && payload.agent && payload.agent.id
@@ -2829,6 +3052,7 @@ export function apply(ctx, config = {}) {
         verifyState.delete(id)
         mainlineState.delete(id)
         branchState.delete(id)
+        cleanupGateSession(id)
       }
     } catch {}
   })
@@ -2924,7 +3148,6 @@ export function apply(ctx, config = {}) {
   let disposeLibraryTool = () => {}
   let disposeGuard = () => {}
   try {
-    const toolsSvc = typeof ctx.get === 'function' ? (ctx.get('tools') || ctx.tools) : ctx.tools
     if (defineTool && toolsSvc && llmSvc) {
       const tool = buildExperimentTool({
         llm: llmSvc,
@@ -2952,6 +3175,7 @@ export function apply(ctx, config = {}) {
       const branchTool = defineTool({
         name: 'enhancer_readonly_branch',
         host: 'independent',
+        isConcurrencySafe: () => true,
         description: '只读数据支路（主链路内按需调用）：读取本地只读事实，包括模型信息、高峰/闲时规则、2026 节假日表、阈值状态、C-01 基线与代码库复查摘要。只读，不修改任何文件。',
         parameters: {
           topic: {
@@ -3013,6 +3237,8 @@ export function apply(ctx, config = {}) {
     try { disposeStream() } catch {}
     try { disposePreStep() } catch {}
     try { disposeTurnStopping() } catch {}
+    try { disposeGateSession() } catch {}
+    try { disposeGateExecute() } catch {}
     try { disposeDisposed() } catch {}
     try { disposeTool() } catch {}
     try { disposeLibraryTool() } catch {}

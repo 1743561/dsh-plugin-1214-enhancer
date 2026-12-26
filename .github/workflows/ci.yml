@@ -31,3 +31,4 @@ jobs:
           node-version: "22"
       - run: node tests/host_plugin.test.mjs
       - run: node tests/library_scoring.test.mjs
+      - run: node tests/parallel_gate.test.mjs

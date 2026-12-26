@@ -309,7 +309,8 @@ def cmd_purge(store, args):
         raise SystemExit("purge 需要 --yes 二次确认")
     data_dir = Path(store.db_path).resolve().parent
     names = [
-        "cost_ledger.jsonl", "host_events.jsonl", "session_samples.jsonl",
+        "cost_ledger.jsonl", "host_events.jsonl", "parallel_gate.jsonl", "parallel_gate.jsonl.1",
+        "session_samples.jsonl",
         "session_pierce.json", "bucket_audit.json", "bucket_samples.csv",
         "code_review.json", "experiments",
     ]

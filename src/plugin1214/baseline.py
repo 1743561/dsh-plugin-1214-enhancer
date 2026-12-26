@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 REQUIRED_TOTAL = 500
@@ -81,6 +82,7 @@ def collect(ledger_path, required: int = REQUIRED_TOTAL, quotas: dict | None = N
     total_input = sum(r.get("input_tokens", 0) for r in rows)
     total_cache = sum(r.get("cache_hit_tokens", 0) for r in rows)
     return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "ledger": str(path),
         "required": required,
         "collected": len(sample_rows),

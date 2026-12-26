@@ -18,7 +18,7 @@
 ## P0 · 先修漏洞与发布阻塞（M 文档 批二优先）
 
 - ✅ **M-07 工作区根合法性校验**：禁止家目录、家目录下一层、盘根等过宽根；推断结果必须过校验，失败报错并给配置提示。验收：浅层目录启动报错；正常 workspace 可启动。（safety.py + index.js 已实现，tests/test_safety.py 通过）
-- ✅ **M-08 读侧允许清单 + 默认关闭落盘 + 导出脱敏 + purge**：`assert_readable` 默认拒绝，仅 workspace/显式允许（`--allow-read` 已加）；ledger/events/pierce 新 data 目录默认关闭（已有文件时自动兼容开启）；export 脱敏；`purge --yes`；docs/CONFIG.md 已说明关闭账本后 check 为 pending。
+- ✅ **M-08 读侧允许清单 + 默认关闭落盘 + 导出脱敏 + purge**：`assert_readable` 默认拒绝，仅 workspace/显式允许（`--allow-read` 已加）；ledger/events/pierce 默认关闭，仅显式 `true` 开启（已有文件不再自动开启）；export 脱敏；`purge --yes`；docs/CONFIG.md 已说明关闭账本后 check 为 pending。
 - ✅ **M-10 许可证强约束**：`ingest url` 缺 license 拒绝；`export --exclude-license GPL,AGPL` 等。（已实现 + tests/test_license_gate.py）
 - ✅ **M-09 受保护路径配置化**：`FISH_HOME` → `protectedPaths`（配置 + `DSH_1214_PROTECTED_PATHS`）；host 将 config 透传到 Python 子进程；文案已改为“受保护路径”。
 - ✅ **M-02 包清单补全**：删 `private`，补 `license`（MIT）、`repository`、`author`、`keywords`、Node engines。npm 不可用，改用 `scripts/check_package.py` 离线校验（已接 CI，OK）。

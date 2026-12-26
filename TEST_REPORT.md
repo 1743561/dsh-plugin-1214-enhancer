@@ -239,7 +239,7 @@ node tests/host_plugin.test.mjs        # 2 项
 - safety.py：assert_readable 默认拒绝，仅 workspace、DSH_1214_ALLOW_READ_PATHS、CLI --allow-read 放行；--allow-read 已加在 ingest file/dir。
 - 导出：store.export_jsonl 递归脱敏 sk-/ghp_/github_pat_/AKIA/private key 与常见 `api_key=` 形态；CLI 提示“导出件已脱敏，仍请人工审看”。
 - purge：`python -m plugin1214 purge --yes` 删除 ledger/events/session_samples/session_pierce/bucket_audit/bucket_samples/code_review/experiments。
-- features 开关：config.features.ledger/events/pierce；新 data 目录默认关，已有 cost_ledger/host_events 文件时兼容自动开（pierce 默认关）。
+- features 开关：config.features.ledger/events/pierce；2026-12-25 本地调整后一律默认关，仅显式 `true` 开启（已有 cost_ledger/host_events 文件不再自动开）。
 - 测试：52 Python + 2 Node 通过；插件重载后 workspaceRoot 仍为 D 工作区。
 
 ## 23. 周度采集流水线起步（2026-12-17 21:45）
@@ -452,3 +452,16 @@ node tests/host_plugin.test.mjs        # 2 项
 - 发现并收紧：contract.tests 默认仅对 reviewed/trusted 记录执行，unverified 默认 skip；CLI 要显式 --allow-unverified 才执行。SECURITY 注明 -I 子进程不等于 OS 沙箱。
 - 检查通过项：workspace root 过宽拒绝、读侧默认拒绝、写侧 assert_workspace_write、license、export 脱敏、purge、feature gates、project_id 过滤。测试：68 Python + 6 Node 通过；link-check 16 文件 broken=0。
 - 残余边界：legacy 无 project_id 记录为跨项目可见（迁移兼容）；导出脱敏是正则近似；config 是信任根；第三方 queue repo 用 git clone（不执行代码）。
+
+## 57. 2026-12-21 周度定时运行
+
+- harvest-report：accepted_last_7d=122、target_met=true、candidate_pool=5、failure_reasons={}；trust reviewed=3/unverified=119；review with_issues=0/with_info=92。
+- M-18 reverse-pipeline 运行：created=192、pending=26、multi_source=0（单源低置信）。
+- 发现并修复 loadCodeGroups `.all(100)` 错误（Node sqlite 抛 column index out of range，导致 innovation suite 报 no code groups）；改 `.all()`；innovation 抽样从 8 组提到 12 组。
+- 本周代码重组 12 组：baseline diversity 0.8744 → enhanced 0.8588（-1.79%）；multi_parent 5/5；报告 data/experiments/exp-innovation-1797856395039.json。本次没有提升，不宣称正收益。
+
+## 58. 2026-12-25 本地调整与更正
+
+- 更正：上文第 344 行 2026-12-18 记录中的 `contractVerifyEnabled` 默认 true 是当时口径；本轮起改为仅显式 `true` 才开启，默认关闭。该历史记录保留不改。
+- 本轮调整：ledger/events 仅显式 `features.ledger/events === true` 才写，不再因已有文件自动续开；bucket_cache 的 key 改为 sha256(trim 后前 1200 字)，旧明文 key 加载时按原字符串直接 sha256 迁移（不二次 trim/slice），已有缓存已迁移为 64 位 hex；contract 子进程仅传最小环境变量白名单，timeout 限制 1–30 秒（非数值/溢出回退 10 秒）；thresholds 的 basis.C-01 标为 2026-12-16 历史冻结快照 507/500，baseline_status 用官方 CLI 刷新为 597/500 ready。
+- 复测：`node --test --test-isolation=none tests/host_plugin.test.mjs` 9/9；`node tests/host_plugin.test.mjs` 9/9；`node tests/library_scoring.test.mjs` 3/3；`tests/test_contract_verify.py` 5/5；`tests/test_baseline.py` 1/1；全量 Python 72/72。原样 `node --test` 在当前 DSH 沙箱受 spawn EPERM 环境限制，非断言失败。

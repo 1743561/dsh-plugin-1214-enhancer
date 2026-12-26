@@ -32,7 +32,7 @@
 - 搜索：FTS5 `code_fts` / `idea_fts` + LIKE 回退；标注查询集见 `scripts/fts_benchmark.py`。
 - 项目边界：`enhancer_library_retrieve` / `store.list_codes/list_ideas` 默认按 `project_id` 过滤，跨项目需显式 `global=true`；`buildReadOnlyFacts` 只有全局计价/节假日/阈值事实，不含项目资产，因此不参与过滤。
 - 第三方代码：`decompose.py` 只做 AST 静态结构分析；不执行、不 import；有风险线索打 `external_untrusted`。
-- 契约：`contract.tests` 在 `-I` 子进程、timeout 内执行；每次验证写 outcomes 并去重。
+- 契约：`contractVerifyEnabled=true` 显式开启后，`contract.tests` 才在 `-I` 子进程、最小环境变量白名单、1–30 秒 timeout 内执行；每次验证写 outcomes 并去重。
 
 ## 本轮模块化改动（2026-12-17）
 

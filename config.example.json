@@ -10,9 +10,17 @@
   "mainlineSteerEnabled": false,
   "verifyBuckets": ["code", "repo"],
   "verifyMaxAttempts": 1,
-  "contractVerifyEnabled": true,
+  "contractVerifyEnabled": false,
   "branchInjectEnabled": false,
   "cua": { "enabled": false },
+  "parallelToolGate": {
+    "enabled": true,
+    "mode": "enforce",
+    "maxParallel": 8,
+    "trustConcurrencySafe": true,
+    "allow": ["read", "read_image", "glob", "grep", "web_search", "web_fetch", "enhancer_readonly_branch"],
+    "block": []
+  },
   "codeReviewEnabled": true,
   "codeReviewWeekday": 1,
   "codeReviewHour": 3,

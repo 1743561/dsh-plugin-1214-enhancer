@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,30 @@ for test in p.get("tests", []):
 print(json.dumps(out, ensure_ascii=False))
 '''
 
+# The DRIVER's exec() runs inside this child process. Pass only system/runtime
+# variables it needs; in particular, API keys and other parent secrets must not
+# be inherited.
+CHILD_ENV_ALLOWLIST = (
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
+)
+MIN_TIMEOUT_SECONDS = 1.0
+MAX_TIMEOUT_SECONDS = 30.0
+
+
+def _child_env():
+    return {name: os.environ[name] for name in CHILD_ENV_ALLOWLIST if name in os.environ}
+
+
+def _bounded_timeout(timeout) -> float:
+    try:
+        value = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        return 10.0
+    if not math.isfinite(value):
+        return 10.0
+    return min(MAX_TIMEOUT_SECONDS, max(MIN_TIMEOUT_SECONDS, value))
+
 
 def run(store, apply=True, timeout=10, allow_unverified=False):
     report = {"ts": _now(), "results": [], "skipped_untrusted": [], "summary": {}}
@@ -65,7 +91,8 @@ def run(store, apply=True, timeout=10, allow_unverified=False):
             try:
                 proc = subprocess.run(
                     [sys.executable, "-I", str(base / "driver.py"), str(base / "payload.json")],
-                    cwd=td, capture_output=True, text=True, timeout=timeout,
+                    cwd=td, capture_output=True, text=True, timeout=_bounded_timeout(timeout),
+                    env=_child_env(),
                     encoding="utf-8", errors="replace",
                 )
                 lines = [x for x in (proc.stdout or "").splitlines() if x.strip()]
